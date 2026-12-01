@@ -2,22 +2,55 @@
 
 Async HTTP handler plugin for the AWS SDK for Ruby, built on `async-http`.
 
-Why:
+## Do you need this gem?
 
-The AWS SDK’s default HTTP transport uses Net::HTTP wrapped in a connection
-pool. Contrary to what you might expect, Net::HTTP itself is fiber-friendly in
-Ruby 3.0+—the fiber scheduler hooks into blocking I/O and yields to other fibers
-automatically.
+Probably not. If AWS calls stall your fibers under Falcon or Async on Ruby 3.4
+or later, try this first:
 
-The problem is that the SDK's Net::HTTP transport is synchronous end-to-end and
-relies on implicit scheduler hooks in Net::HTTP, OpenSSL, and DNS resolution. In
-practice, these hooks don't yield reliably, so the single reactor thread gets
-blocked often enough that all fibers serialize instead of overlapping.
+```ruby
+# In a Rails app: config/initializers/tcp_fast_fallback.rb
+require 'socket'
+Socket.tcp_fast_fallback = false
+```
 
-For high-throughput AWS APIs (DynamoDB, STS, IAM, Lambda), we need an
-async-compatible transport to restore concurrent I/O without threads.
+Or set `RUBY_TCP_NO_FAST_FALLBACK=1` in the environment, which needs no code.
+Either way it is process-wide. Its trade-offs are listed under
+[Benchmark](#benchmark).
 
-More background in [my blog post](https://thomas-witt.com/blog/aws-sdk-http-async/).
+How this gem came about:
+
+1. **I had a performance problem.** Requests that fan out DynamoDB queries in
+   fibers under Falcon were slow in production.
+2. **I thought async-http would solve it, and it did.** The same fan-out in
+   threads was fast, so I concluded that the SDK’s Net::HTTP transport
+   serializes fibers. I wrote this gem to put the SDK on async-http, and the
+   problem went away.
+3. **What I can reproduce is a different cause: a bug in Ruby.** Since Ruby
+   3.4, every new Net::HTTP connection to a host name blocks the event loop
+   during its DNS lookup
+   ([Ruby Bug #21270](https://bugs.ruby-lang.org/issues/21270)). It hits
+   fibers and not threads, and async-http does not use that code path. On
+   pooled connections, fibers overlap fully on the SDK’s Net::HTTP transport.
+   I never measured DNS latency in production, so I can’t prove that the bug
+   explains everything I saw.
+4. **That problem has a one-line fix,** the one above. The gem works and does
+   what it should, but it is now more of a technology exercise.
+
+The numbers are in [Benchmark](#benchmark). The discussion with the AWS SDK
+team is in
+[aws/aws-sdk-ruby#2621](https://github.com/aws/aws-sdk-ruby/issues/2621), and
+the story behind the gem is in
+[my blog post](https://thomas-witt.com/blog/aws-sdk-http-async/).
+
+What the gem still does differently from the SDK’s Net::HTTP transport:
+
+- **The Ruby bug does not affect it,** and it needs no process-wide switch.
+- **Its connection pool is bounded** per reactor and endpoint
+  (`async_http_connection_limit`). The SDK’s Net::HTTP pool has no limit.
+- **It has an optional total request deadline** (`async_http_total_timeout`).
+
+What it costs: about 0.1–0.2 ms more per request than Net::HTTP on pooled
+connections, and one more dependency in the request path.
 
 ## Installation
 
@@ -611,6 +644,141 @@ and Set‑Cookie2 values are joined with "\n" to preserve cookie boundaries.
 
 See `md-docs/aws-sdk-http-async-rfc.md` for current design notes.
 
+## Benchmark
+
+Ten concurrent DynamoDB `Query` calls through the SDK on cold connections (an
+empty pool), against a local TLS endpoint with 50 ms of latency and a real,
+slow DNS server. My January 2026 stack: Ruby 3.4.8, aws-sdk-core 3.241.3,
+async 2.35.3, async-http 0.94.0, net-http 0.9.1 and 0.1.0 of this gem, in
+Docker on an arm64 laptop. Median wall-clock ms:
+
+| DNS server answers after | threads + Net::HTTP | fibers + Net::HTTP | fibers + Net::HTTP, `Socket.tcp_fast_fallback = false` | fibers + this gem |
+| --- | ---: | ---: | ---: | ---: |
+| 1 ms | 69 | 94 | 70 | 69 |
+| 5 ms | 71 | 136 | 71 | 70 |
+| 20 ms | 84 | 238 | 85 | 87 |
+| 100 ms | 172 | 630 | 175 | 178 |
+
+Each cell is the mean of two runs, each the median of five fan-outs.
+
+- **Pooled connections are unaffected.** With a filled pool and 0.1.1 or later
+  of this gem, both transports take about 60 ms with fast or slow DNS.
+- **Not version specific.** On Ruby 4.0.10 with 0.2.0 of this gem the 100 ms
+  row is 174 / 630 / 176 / 175. The fibers cell varies with machine load
+  (575–630).
+- **630 ms, not 10 × 100 ms,** because only five of the ten calls open a
+  connection. The others start late enough to reuse one.
+- **Cold connections are common at low traffic.** The SDK pool drops sessions
+  idle for more than 5 s (`http_idle_timeout`), and the regional DynamoDB name
+  has a 5 s TTL.
+- **A fix in Ruby is proposed:**
+  [ruby/ruby#18370](https://github.com/ruby/ruby/pull/18370), open since
+  August 2026.
+
+The one-line fix has trade-offs of its own:
+
+- It is process-wide: it turns Happy Eyeballs off by default for every socket.
+- Under Async, lookups then go through Ruby’s `Resolv` instead of libc. On a
+  dual-stack host `Resolv` asks for AAAA and then A, one after the other.
+- On Ruby 4.0 that lookup is not covered by `http_open_timeout`: with a DNS
+  server that never answers, a connect took 75 s to fail (Ruby 4.0.6).
+
+The last two points apply to this gem as well: async-http resolves through
+`Resolv` too.
+
+### Run it yourself
+
+The scripts are in [`benchmark/`](benchmark). They need no AWS account.
+
+```sh
+cd benchmark
+
+# The Ruby bug without the SDK (Ruby >= 3.4)
+ruby hev2_min.rb
+
+# One row of the table (100 ms; REAL_DNS_MS=1, 5 or 20 for the others), on Ruby 4.0
+# with current gems. It starts a slow DNS server inside a disposable container.
+docker run --rm -v "$PWD:/w:ro" -e REAL_DNS_MS=100 ruby:4.0 ruby /w/repro.rb
+
+# Without Docker: the slow resolver is simulated (see the header of repro.rb)
+ruby repro.rb
+```
+
+`hev2_min.rb` opens five connections with `TCPSocket.new`, each with a
+simulated 200 ms lookup. On Ruby 4.0.10 (macOS) that took 209 ms in threads
+and 1021 ms in fibers. With `fast_fallback: false`, which is what
+`Socket.tcp_fast_fallback = false` makes the default, the fibers took 202 ms;
+in that row the lookup delay is a fiber sleep, because Ruby’s test hook does
+not reach `Resolv`.
+
+<details>
+<summary>benchmark/hev2_min.rb</summary>
+
+```ruby
+# frozen_string_literal: true
+
+# Minimal illustration of https://bugs.ruby-lang.org/issues/21270, without the AWS SDK. From benchmark/:  ruby hev2_min.rb
+# Since Ruby 3.4, TCPSocket.new does Happy Eyeballs v2 and waits for its getaddrinfo(3) helper threads in a
+# select(2) that bypasses the fiber scheduler: while a name resolves, no other fiber on that thread runs.
+require 'bundler/inline'
+gemfile do
+  source 'https://rubygems.org'
+  gem 'async'
+end
+require 'socket'
+
+N = 5
+DELAY_MS = 200 # per name resolution
+
+def elapsed_ms
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+  yield
+  Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
+end
+
+servers = [TCPServer.new('127.0.0.1', 0)] # "localhost" may resolve to either loopback address: listen on both
+PORT = servers.first.addr[1]
+servers << TCPServer.new('::1', PORT) if Socket.ip_address_list.any?(&:ipv6_loopback?)
+servers.each { |server| Thread.new { loop { server.accept.close } } }
+connect = ->(**options) { TCPSocket.new('localhost', PORT, **options).close }
+
+# The slow resolver is simulated. With Happy Eyeballs, Ruby's own test hook makes the helper threads sleep before
+# they report: 2n+1 ms on Ruby 3.4 and 4.0, n ms on Ruby 4.1, so keep the candidate that measures closest to DELAY_MS.
+HAPPY = [(DELAY_MS - 1) / 2, DELAY_MS]
+  .map { |n| { fast_fallback: true, test_mode_settings: { delay: { ipv4: n, ipv6: n } } } }
+  .min_by { |options| (elapsed_ms { connect.call(**options) } - DELAY_MS).abs }
+# Without Happy Eyeballs, TCPSocket.new resolves through the fiber scheduler, which that hook does not reach.
+# There the same delay is a fiber sleep, so the row marked * cannot block the reactor by construction.
+Async::Scheduler.prepend(Module.new do
+  def address_resolve(hostname)
+    sleep DELAY_MS / 1000.0
+    super
+  end
+end)
+
+lookup = elapsed_ms { connect.call(**HAPPY) }.round
+puts RUBY_DESCRIPTION, "async #{Async::VERSION}, Socket.tcp_fast_fallback=#{Socket.tcp_fast_fallback}",
+     "#{N} x TCPSocket.new('localhost', port); one of them alone, lookup delayed by the test hook, takes #{lookup} ms"
+wall = elapsed_ms { Array.new(N) { Thread.new { connect.call(**HAPPY) } }.each(&:join) }
+printf("%-32s wall %4d ms\n", 'threads, fast_fallback: true', wall)
+
+rows = { 'fibers, fast_fallback: true' => HAPPY, 'fibers, fast_fallback: false *' => { fast_fallback: false } }
+rows.each do |label, options|
+  Sync do |task|
+    late = 0.0 # the most a fiber that only sleeps 1 ms at a time was late
+    probe = task.async { loop { late = [late, elapsed_ms { sleep 0.001 } - 1].max } }
+    wall = elapsed_ms { Array.new(N) { task.async { connect.call(**options) } }.each(&:wait) }
+    sleep 0.003 # lets the timer fiber wake up once more, so it also counts a delay that ended with the last connect
+    printf("%-32s wall %4d ms; a 1 ms timer fiber was up to %3d ms late\n", label, wall, late)
+  ensure
+    probe&.stop
+  end
+end
+puts '* lookup delay simulated by a fiber sleep in the scheduler (Fiber.scheduler.address_resolve)'
+```
+
+</details>
+
 ## Development
 
 ```bash
@@ -626,7 +794,7 @@ bin/ci
 Quick reference:
 
 ```bash
-VERSION=0.2.0
+VERSION=0.2.1
 
 # Build + push (after version bump + changelog)
 gem build aws-sdk-http-async.gemspec

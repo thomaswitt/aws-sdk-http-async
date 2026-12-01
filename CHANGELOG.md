@@ -1,6 +1,11 @@
 Unreleased Changes
 ------------------
 
+0.2.1 (2026-12-01)
+------------------
+
+* Issue - Correct the README and the RFC: on pooled connections, fibers do not serialize on the SDK's Net::HTTP transport. The slowdown that reproduces is Ruby Bug #21270 (since Ruby 3.4 every new Net::HTTP connection to a host name blocks the event loop during its DNS lookup), which `Socket.tcp_fast_fallback = false` avoids as well. The benchmark scripts are in `benchmark/`. The library code is unchanged.
+
 0.2.0 (2026-11-27)
 ------------------
 

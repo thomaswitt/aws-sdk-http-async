@@ -6,7 +6,9 @@
 
 ## Motivation
 
-Net::HTTP blocks fibers, which defeats Falcon’s concurrency model. For high-throughput AWS APIs (DynamoDB, STS, IAM, Lambda), we need an async-compatible transport to restore concurrent I/O without threads.
+The gem was written in January 2026 on the belief that the SDK’s Net::HTTP transport blocks fibers. Measurements in December 2026 (see `benchmark/` and the Benchmark section of the README) showed that it does not: on pooled connections fibers overlap fully. What does block the reactor is Ruby Bug #21270: since Ruby 3.4, `TCPSocket.open` waits for the DNS lookup of every new connection to a host name outside the fiber scheduler. async-http does not use that code path, and `Socket.tcp_fast_fallback = false` avoids it on Net::HTTP too.
+
+What remains as motivation: a transport that the Ruby bug does not affect without a process-wide switch, a connection pool bounded per reactor and endpoint, and an optional total request deadline.
 
 ## Goals
 
