@@ -26,7 +26,7 @@ Gem::Specification.new do |spec|
   spec.add_development_dependency('rubocop-rake', '~> 0.6')
   spec.add_development_dependency('rubocop-rspec', '~> 3.0')
   spec.add_development_dependency('rufo', '~> 0.18')
-  spec.add_development_dependency('webmock', '~> 3.0')
+  spec.add_development_dependency('webmock', '~> 4.2')
 
   spec.metadata = {
     'source_code_uri' => 'https://github.com/thomaswitt/aws-sdk-http-async',
