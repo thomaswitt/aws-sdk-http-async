@@ -33,7 +33,7 @@ services:
       start_period: 10s
 
   rustfs:
-    image: rustfs/rustfs:1.0.7
+    image: rustfs/rustfs:1.1.0
     container_name: rustfs-local-9010
     restart: always
     ports:
